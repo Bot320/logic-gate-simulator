@@ -27,3 +27,12 @@ Code: `logicsim/model.py` (simulation, no GTK), `logicsim/symbols.py` (cairo sym
     ./install.sh --uninstall
 
 Then run `logic-gate-simulator` or open "Logic Gate Simulator" from the app menu.
+
+## Web version
+
+The same simulator runs entirely in the browser (plain JavaScript, no build step, no external requests):
+**https://bot320.github.io/logic-gate-simulator/**
+
+Source in `docs/` (served by GitHub Pages). Circuit files are interchangeable with the desktop app.
+Run locally with `python3 -m http.server --directory docs` and open http://localhost:8000.
+Browser tests: `python3 docs/tests/make_fixtures.py`, then open `/tests/test.html` and `/tests/app_smoke.html`.

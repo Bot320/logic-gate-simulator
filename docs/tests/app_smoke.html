@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>App smoke test — Logic Gate Simulator</title>
+  <link rel="stylesheet" href="../style.css">
+  <style>
+    * { animation: none !important; transition: none !important; }
+    html, body { overflow: auto; }
+    body { padding: 0; }
+    #banner { font: 800 40px/1 system-ui, sans-serif; padding: 16px 20px; color: #fff; background: #777; letter-spacing: 0.04em; }
+    #banner.pass { background: #26a269; }
+    #banner.fail { background: #c01c28; }
+    #banner small { font-size: 16px; font-weight: 600; margin-left: 16px; letter-spacing: 0; }
+    #main { display: flex; gap: 0; height: calc(100vh - 72px); min-height: 600px; }
+    #log { width: 380px; flex: none; overflow: auto; margin: 0; padding: 10px 12px; font: 12px/1.45 ui-monospace, monospace; white-space: pre-wrap; border-right: 1px solid var(--border); }
+    #log .ok { color: #26a269; }
+    #log .bad { color: #e01b24; font-weight: 700; }
+    #host { flex: 1; min-width: 0; position: relative; }
+  </style>
+</head>
+<body>
+  <div id="banner">RUNNING…</div>
+  <div id="main">
+    <pre id="log"></pre>
+    <div id="host" class="lgs-app"></div>
+  </div>
+  <script type="module" src="app_smoke.js"></script>
+</body>
+</html>

@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Logic core tests</title>
+<style>
+  body { font: 14px/1.4 system-ui, sans-serif; margin: 16px; background: #fff; color: #111; }
+  #status { font-size: 44px; font-weight: 700; margin: 0 0 12px; }
+  #status.pass { color: #127a2a; }
+  #status.fail { color: #b3261e; }
+  ul { list-style: none; padding: 0; margin: 0; }
+  li { font-family: ui-monospace, monospace; font-size: 13px; padding: 1px 0; }
+  li.bad { color: #b3261e; font-weight: 600; }
+  li.ok { color: #333; }
+  pre { white-space: pre-wrap; word-break: break-all; font-weight: 400; margin: 2px 0 8px 24px;
+        background: #fdecea; padding: 4px; }
+</style>
+</head>
+<body>
+<h1 id="status">RUNNING (if this stays, a script error occurred)</h1>
+<ul id="results"></ul>
+<script type="module" src="test.js"></script>
+</body>
+</html>
