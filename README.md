@@ -11,6 +11,12 @@ Interactive logic gate simulator built with Python, GTK4 and libadwaita (PyGObje
 - Drag from an output pin to an input pin to wire; drag bodies to move; click switches, hold push buttons
 - Right-click: delete / set gate input count (2–8); Delete key removes selection
 - Ctrl+scroll zooms, drag empty space pans; Ctrl+N/O/S for new/open/save (JSON)
+- Comment boxes (coloured, titled) group parts: drag the title bar to move the box with its contents
+- Wire checkpoints: double-click a wire to add a point, drag it to re-route, double-click to remove
+- Live truth table of all inputs (switches/buttons) and outputs (LEDs), current row highlighted; right-click parts to label them
+- Free text boxes and editable tables (double-click a cell; right-click for rows/columns)
+- Subtle glow pulses travel along powered wires towards the lamps
+- Global snap grid (1/2/4 units, Alt bypasses) from the grid menu; view settings saved in ~/.config/logic-gate-simulator/
 - Feedback loops (e.g. SR latches) work; oscillating circuits are flagged in the status bar
 
 Code: `logicsim/model.py` (simulation, no GTK), `logicsim/symbols.py` (cairo symbols), `logicsim/app.py` (UI).
