@@ -197,6 +197,11 @@ class Annotation:
     auto: bool = False      # TABLE: live truth table, regenerated from the circuit
     split_col: int = 0      # TABLE: columns < split_col are inputs (double line before it)
     active_row: int = -1    # TABLE (auto): row matching the current input state, -1 = none
+    synth: bool = False     # TABLE: design table - the circuit is built from it (build_from_table)
+    generated: list[int] = field(default_factory=list)   # ids of items built from this table
+    gen_origin: tuple[int, int] | None = None            # top-left of the built circuit
+    synth_info: str = ""    # transient: expressions of the last build, or the error message
+    synth_ok: bool = True   # transient: False if the last build failed (synth_info says why)
 
     def __post_init__(self) -> None:
         self.kind = AnnotationKind(self.kind)
@@ -288,6 +293,9 @@ class Annotation:
         if self.kind == AnnotationKind.TABLE:
             d.update(cells=self.cells, col_widths=self.col_widths, header=self.header,
                      auto=self.auto, split_col=self.split_col)
+            if self.synth:
+                d.update(synth=True, generated=self.generated,
+                         gen_origin=list(self.gen_origin) if self.gen_origin else None)
         else:
             d.update(w=self.w, h=self.h, text=self.text)
             if self.kind == AnnotationKind.FRAME:
@@ -303,7 +311,10 @@ class Annotation:
                    str(d.get("color", "yellow")), float(d.get("font_size", 1.0)),
                    [[str(c) for c in row] for row in d.get("cells", [])],
                    [int(w) for w in d.get("col_widths", [])], bool(d.get("header", True)),
-                   bool(d.get("auto", False)), int(d.get("split_col", 0)))
+                   bool(d.get("auto", False)), int(d.get("split_col", 0)),
+                   synth=bool(d.get("synth", False)),
+                   generated=[int(i) for i in d.get("generated", [])],
+                   gen_origin=tuple(d["gen_origin"]) if d.get("gen_origin") else None)
 
 
 @dataclass
@@ -438,6 +449,197 @@ class Circuit:
 
     def remove_annotation(self, ann_id: int) -> None:
         self.annotations.pop(ann_id, None)
+
+    # ---- design from truth table ------------------------------------------
+    def add_synth_table(self, x: int, y: int, n_inputs: int = 2, n_outputs: int = 1) -> Annotation:
+        """A design table: all input combinations pre-filled, outputs 0. Fill
+        in the outputs and the circuit is built next to it (build_from_table)."""
+        from .synth import MAX_SYNTH_INPUTS, blank_table
+        n_inputs = max(1, min(MAX_SYNTH_INPUTS, n_inputs))
+        n_outputs = max(1, min(8, n_outputs))
+        a = Annotation(self._new_id(), AnnotationKind.TABLE, x, y,
+                       cells=blank_table(n_inputs, n_outputs), split_col=n_inputs, synth=True)
+        self.annotations[a.id] = a
+        self.build_from_table(a)
+        return a
+
+    def resize_synth_table(self, ann: Annotation, n_inputs: int, n_outputs: int) -> None:
+        """Change the number of inputs/outputs of a design table, keeping
+        header names and (if the input count is unchanged) output values."""
+        from .synth import MAX_SYNTH_INPUTS, blank_table
+        n_inputs = max(1, min(MAX_SYNTH_INPUTS, n_inputs))
+        n_outputs = max(1, min(8, n_outputs))
+        old_n, old = ann.split_col, ann.cells
+        new = blank_table(n_inputs, n_outputs)
+        for i in range(min(n_inputs, old_n)):
+            new[0][i] = old[0][i]
+        for j in range(n_outputs):
+            if old_n + j < len(old[0]):
+                new[0][n_inputs + j] = old[0][old_n + j]
+        if n_inputs == old_n:
+            old_rows = {tuple(r[:old_n]): r[old_n:] for r in old[1:]}
+            for r in new[1:]:
+                prev = old_rows.get(tuple(r[:n_inputs]), [])
+                for j in range(min(n_outputs, len(prev))):
+                    r[n_inputs + j] = prev[j]
+        ann.cells, ann.split_col = new, n_inputs
+        ann.col_widths = [DEFAULT_COL_W] * ann.cols
+        self.build_from_table(ann)
+
+    def detach_synth(self, ann: Annotation) -> None:
+        """Stop rebuilding: the table becomes a plain table and the built
+        circuit stays as normal, editable parts."""
+        ann.synth = False
+        ann.generated = []
+        ann.synth_info = ""
+
+    def remove_generated(self, ann: Annotation) -> None:
+        ids = set(ann.generated)
+        for item_id in ids:
+            self.components.pop(item_id, None)
+            self.annotations.pop(item_id, None)
+        self.wires = [w for w in self.wires if w.src not in ids and w.dst not in ids]
+        ann.generated = []
+
+    def build_from_table(self, ann: Annotation) -> bool:
+        """(Re)build the minimal sum-of-products circuit for a design table.
+        Previously built parts are replaced at their current position. Returns
+        False (and sets ann.synth_info to the reason) if the table is invalid;
+        the previous circuit is then left untouched."""
+        from . import synth
+        try:
+            in_names, out_names, ones, dcs = synth.parse_table(ann.cells, ann.split_col)
+        except ValueError as exc:
+            ann.synth_ok, ann.synth_info = False, str(exc)
+            return False
+        n = len(in_names)
+        # follow the built circuit if the user moved it (first item = first switch)
+        first = next((self.components[i] for i in ann.generated if i in self.components), None)
+        if first is not None and first.kind == Kind.SWITCH:
+            ann.gen_origin = (first.x, first.y - 1)
+        if ann.gen_origin is None:
+            # frame title + expression lines sit above the circuit; align the frame with the table
+            ann.gen_origin = (ann.x + ann.size[0] + 8,
+                              ann.y + 4 + (len(out_names) * 13 + 9) // 10)
+        self.remove_generated(ann)
+        ox, oy = ann.gen_origin
+        terms_per_out = [synth.minimize(n, ones[j], dcs[j]) for j in range(len(out_names))]
+        gen: list[int] = []
+
+        def add(kind, x, y, n_in=2, label=""):
+            comp = Component(self._new_id(), kind, x, y, n_in, label=label)
+            self.components[comp.id] = comp
+            gen.append(comp.id)
+            return comp
+
+        def wire(src, dst, pin, points=()):
+            self.wires.append(Wire(src.id, 0, dst.id, pin, [tuple(p) for p in points]))
+
+        # inputs: a switch per variable plus an inverter when the complement is used.
+        # Each literal gets its own vertical "rail" that feeds the AND gates.
+        need_neg = {i for terms in terms_per_out for t in terms
+                    for i, pos in synth.literals(n, t) if not pos}
+        sources = {}      # (input, positive) -> (component, output row)
+        rail_x = {}
+        xr = ox + 15
+        for i in range(n):
+            row = oy + 2 + 4 * i
+            sw = add(Kind.SWITCH, ox, row - 1, label=in_names[i])
+            sources[(i, True)] = (sw, row)
+            rail_x[(i, True)] = xr + 4 * i
+            if i in need_neg:
+                inv = add(Kind.NOT, ox + 6, row + 1)
+                wire(sw, inv, 0, [(ox + 5, row), (ox + 5, row + 2)])
+                sources[(i, False)] = (inv, row + 2)
+                rail_x[(i, False)] = xr + 4 * i + 2
+        x_and = xr + 4 * n + 2
+
+        # product terms, shared between outputs
+        all_terms = []
+        for terms in terms_per_out:
+            for t in terms:
+                if t not in all_terms:
+                    all_terms.append(t)
+        term_sig = {}     # implicant -> (component, output row, waypoint prefix)
+        y = oy
+        for t in all_terms:
+            lits = synth.literals(n, t)
+            if not lits:                       # constant 1: inverter with open input
+                one = add(Kind.NOT, x_and, y, label="1")
+                term_sig[t] = (one, y + 1, [])
+                y += 4
+            elif len(lits) == 1:               # single literal: tap the rail directly
+                src, srow = sources[lits[0]]
+                rx = rail_x[lits[0]]
+                term_sig[t] = (src, y + 1, [(rx, srow), (rx, y + 1)])
+                y += 4
+            else:
+                gate = add(Kind.AND, x_and, y, len(lits))
+                for pin, lit in enumerate(lits):
+                    src, srow = sources[lit]
+                    rx = rail_x[lit]
+                    prow = gate.abs_input_pin(pin)[1]
+                    wire(src, gate, pin, [(rx, srow), (rx, prow)])
+                term_sig[t] = (gate, gate.abs_output_pin()[1], [])
+                y += gate.size[1] + 2
+
+        # one vertical channel per term between the AND column and the OR column
+        ch0 = x_and + GATE_WIDTH + 2
+        channel = {t: ch0 + k for k, t in enumerate(all_terms)}
+        x_or = ch0 + len(all_terms) + 2
+
+        def route_term(t, dst, pin):
+            src, srow, prefix = term_sig[t]
+            cx = channel[t]
+            wire(src, dst, pin, prefix + [(cx, srow), (cx, dst.abs_input_pin(pin)[1])])
+
+        y_out = oy
+        exprs = []
+        for j, terms in enumerate(terms_per_out):
+            exprs.append(f"{out_names[j]} = {synth.expression(n, in_names, terms)}")
+            if len(terms) <= 1:
+                led = add(Kind.LED, x_or + 2 * GATE_WIDTH + 4, y_out, label=out_names[j])
+                if terms:
+                    route_term(terms[0], led, 0)
+                y_out += 4
+                continue
+            groups = [terms[k:k + MAX_INPUTS] for k in range(0, len(terms), MAX_INPUTS)]
+            if len(groups) == 1:
+                final = add(Kind.OR, x_or, y_out, len(terms))
+                for pin, t in enumerate(terms):
+                    route_term(t, final, pin)
+                bottom = final.y + final.size[1]
+            else:                              # wide OR: two levels
+                firsts, yy = [], y_out
+                for g in groups:
+                    gate = add(Kind.OR, x_or, yy, max(2, len(g)))
+                    for pin, t in enumerate(g):
+                        route_term(t, gate, pin)
+                    firsts.append(gate)
+                    yy += gate.size[1] + 2
+                final = add(Kind.OR, x_or + GATE_WIDTH + 4, y_out, max(2, len(firsts)))
+                for pin, g in enumerate(firsts):
+                    wire(g, final, pin)
+                bottom = max(yy - 2, final.y + final.size[1])
+            fy = final.abs_output_pin()[1]
+            led = add(Kind.LED, x_or + 2 * GATE_WIDTH + 4, fy - 1, label=out_names[j])
+            wire(final, led, 0)
+            y_out = bottom + 2
+
+        # a comment frame around the built circuit, listing the expressions
+        boxes = [(c.x, c.y, *c.size) for c in (self.components[i] for i in gen)]
+        x0 = min(b[0] for b in boxes) - 4
+        y0 = min(b[1] for b in boxes) - 4 - (len(exprs) * 13 + 9) // 10
+        x1 = max(b[0] + b[2] for b in boxes) + 6
+        y1 = max(b[1] + b[3] for b in boxes) + 2
+        frame = Annotation(self._new_id(), AnnotationKind.FRAME, x0, y0, x1 - x0, y1 - y0,
+                           "Built from truth table\n" + "\n".join(exprs), "green")
+        self.annotations[frame.id] = frame
+        gen.append(frame.id)
+        ann.generated = gen
+        ann.synth_ok, ann.synth_info = True, "\n".join(exprs)
+        self.topology_changed()
+        return True
 
     def items_in_frame(self, frame: Annotation):
         """Components, annotations (excluding the frame) and (wire, index)
