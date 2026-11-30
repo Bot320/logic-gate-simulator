@@ -17,12 +17,21 @@ import math
 from dataclasses import dataclass
 
 import cairo
+import gi
 
-from .model import (
+gi.require_version("Pango", "1.0")
+gi.require_version("PangoCairo", "1.0")
+from gi.repository import Pango, PangoCairo  # noqa: E402
+
+from .model import (  # noqa: E402
+    Annotation,
     Component,
+    FRAME_COLORS,
     INVERTED_KINDS,
     Kind,
     MULTI_INPUT_KINDS,
+    SOURCE_KINDS,
+    TABLE_ROW_H,
 )
 
 STYLES = ("US", "EU")
@@ -633,7 +642,12 @@ def draw_pin_highlight(cr, x: float, y: float, theme: Theme) -> None:
 def draw_palette_icon(cr, kind, style: str, theme: Theme,
                       width: float, height: float) -> None:
     """Small icon of ``kind`` fitted (centred) into a width x height pixel box
-    whose top-left is the current origin."""
+    whose top-left is the current origin. ``kind`` is a gate ``Kind`` or one
+    of the annotation tool names "FRAME", "TEXT", "TABLE", "TRUTH_TABLE"."""
+    name = getattr(kind, "value", kind)
+    if name in ANNOTATION_ICON_KINDS:
+        _draw_annotation_icon(cr, name, theme, width, height)
+        return
     comp = Component(0, Kind(kind), 0, 0, 2)
     w, h = comp.size
     pad = 0.08
@@ -647,4 +661,458 @@ def draw_palette_icon(cr, kind, style: str, theme: Theme,
     lw = max(LINE_WIDTH, 1.3 / scale)
     _draw_component(cr, comp, style, theme, [False] * comp.input_count,
                     False, False, lw)
+    cr.restore()
+
+
+# --------------------------------------------------------------------------
+# annotations: comment frames, text boxes, tables; wire waypoints; labels
+# --------------------------------------------------------------------------
+FRAME_TITLE_H = 2.0      # grid units: height of a comment frame's title bar (drag handle)
+RESIZE_HANDLE = 1.0      # grid units: size of the square resize grip (bottom-right corner)
+ANNOTATION_ICON_KINDS = ("FRAME", "TEXT", "TABLE", "TRUTH_TABLE")
+
+FONT_FAMILY = "Sans"
+_PK = 64.0               # Pango is laid out at 64x so hinting/rounding stays negligible
+
+_FRAME_RGB = {
+    "yellow": (0.96, 0.74, 0.10),
+    "blue": (0.26, 0.56, 0.96),
+    "green": (0.22, 0.70, 0.40),
+    "red": (0.92, 0.32, 0.30),
+    "purple": (0.62, 0.42, 0.90),
+    "gray": (0.56, 0.58, 0.63),
+}
+
+
+def frame_color(name: str, theme) -> RGB:
+    """Accent colour of a comment frame (one of FRAME_COLORS)."""
+    rgb = _FRAME_RGB.get(name, _FRAME_RGB[FRAME_COLORS[0]])
+    if _is_dark(theme):   # a touch brighter so it reads on dark backgrounds
+        return _mix(rgb, (1.0, 1.0, 1.0), 0.12)
+    return _mix(rgb, (0.0, 0.0, 0.0), 0.08)
+
+
+def _font_options() -> cairo.FontOptions:
+    fo = cairo.FontOptions()
+    fo.set_hint_metrics(cairo.HINT_METRICS_OFF)
+    fo.set_hint_style(cairo.HINT_STYLE_NONE)
+    fo.set_antialias(cairo.ANTIALIAS_GRAY)
+    return fo
+
+
+_FONT_OPTIONS = _font_options()
+
+
+def _make_layout(cr, text, size, bold=False, width=None, max_lines=0,
+                 align=Pango.Alignment.LEFT, ellipsize=False, max_height=None):
+    """Pango layout for ``text`` in a context already scaled by 1/_PK."""
+    layout = PangoCairo.create_layout(cr)
+    PangoCairo.context_set_font_options(layout.get_context(), _FONT_OPTIONS)
+    layout.context_changed()
+    desc = Pango.FontDescription.from_string(FONT_FAMILY)
+    desc.set_absolute_size(size * _PK * Pango.SCALE)
+    desc.set_weight(Pango.Weight.BOLD if bold else Pango.Weight.NORMAL)
+    layout.set_font_description(desc)
+    if width is not None:
+        layout.set_width(max(1, int(width * _PK * Pango.SCALE)))
+        layout.set_wrap(Pango.WrapMode.WORD_CHAR)
+    if ellipsize:
+        layout.set_ellipsize(Pango.EllipsizeMode.END)
+    if max_lines:
+        layout.set_height(-max_lines)
+    elif max_height is not None:   # drop lines that do not fit, ellipsize the last one
+        layout.set_ellipsize(Pango.EllipsizeMode.END)
+        layout.set_height(max(1, int(max_height * _PK * Pango.SCALE)))
+    layout.set_alignment(align)
+    layout.set_text(text, -1)
+    return layout
+
+
+def _text(cr, text, x, y, size, *, bold=False, width=None, max_lines=0,
+          align="left", ellipsize=False, anchor_x=0.0, anchor_y=0.0, max_height=None):
+    """Draw ``text`` with Pango in grid units using the current source.
+
+    (x, y) is the anchor point; ``anchor_x``/``anchor_y`` in [0, 1] pick which
+    point of the text's logical box lands there (0 = left/top, 0.5 = centre,
+    1 = right/bottom). With ``width`` the text wraps (or ellipsizes) and is
+    aligned inside that width. Returns the logical (w, h) in grid units."""
+    if not text:
+        return 0.0, 0.0
+    pal = {"left": Pango.Alignment.LEFT, "center": Pango.Alignment.CENTER,
+           "right": Pango.Alignment.RIGHT}[align]
+    cr.save()
+    cr.translate(x, y)
+    cr.scale(1 / _PK, 1 / _PK)
+    layout = _make_layout(cr, text, size, bold, width, max_lines, pal, ellipsize,
+                          max_height)
+    _ink, logical = layout.get_extents()
+    lw = (width * _PK) if width is not None else logical.width / Pango.SCALE
+    lh = logical.height / Pango.SCALE
+    lx = 0.0 if width is not None else logical.x / Pango.SCALE
+    cr.move_to(-lx - anchor_x * lw, -anchor_y * lh)
+    PangoCairo.show_layout(cr, layout)
+    cr.new_path()
+    cr.restore()
+    return lw / _PK, lh / _PK
+
+
+def _resize_grip(cr, w, h, color):
+    """Three diagonal lines filling the RESIZE_HANDLE square at (w, h)."""
+    s = RESIZE_HANDLE
+    cr.save()
+    cr.set_source_rgb(*color)
+    cr.set_line_width(0.09)
+    cr.set_line_cap(cairo.LINE_CAP_ROUND)
+    for f in (0.25, 0.5, 0.75):
+        d = s * f
+        cr.move_to(w - d - 0.12, h - 0.12)
+        cr.line_to(w - 0.12, h - d - 0.12)
+    cr.stroke()
+    cr.restore()
+
+
+def draw_frame(cr, ann: Annotation, theme: Theme, selected: bool = False) -> None:
+    """Comment frame in local units: box [0, w] x [0, h]."""
+    w, h = ann.size
+    col = frame_color(ann.color, theme)
+    dark = _is_dark(theme)
+    r = 0.45
+    lines = (ann.text or "").split("\n")
+    title, body = lines[0], "\n".join(lines[1:]).strip("\n")
+    cr.save()
+    cr.new_path()
+    # translucent body
+    _rounded_rect(cr, 0, 0, w, h, r)
+    cr.set_source_rgba(*col, 0.14 if dark else 0.10)
+    cr.fill()
+    # title bar (rounded top corners only)
+    th = min(FRAME_TITLE_H, h)
+    cr.save()
+    cr.rectangle(0, 0, w, th)
+    cr.clip()
+    _rounded_rect(cr, 0, 0, w, h, r)
+    cr.set_source_rgba(*col, 0.32 if dark else 0.30)
+    cr.fill()
+    cr.restore()
+    cr.move_to(0, th)
+    cr.line_to(w, th)
+    cr.set_source_rgba(*col, 0.55)
+    cr.set_line_width(0.05)
+    cr.stroke()
+    # border
+    _rounded_rect(cr, 0.04, 0.04, w - 0.08, h - 0.08, r)
+    cr.set_source_rgb(*(theme.selected if selected else col))
+    cr.set_line_width(0.12 if selected else 0.08)
+    cr.stroke()
+    # title
+    pad = 0.5
+    if title:
+        cr.save()
+        cr.rectangle(0, 0, w, th)
+        cr.clip()
+        cr.set_source_rgb(*theme.fg)
+        _text(cr, title, pad, th / 2, 1.0, bold=True, width=max(0.5, w - 2 * pad),
+              max_lines=1, ellipsize=True, anchor_y=0.5)
+        cr.restore()
+    # comment body
+    if body and h > th:
+        cr.save()
+        cr.rectangle(0.1, th, w - 0.2, h - th - 0.1)
+        cr.clip()
+        cr.set_source_rgba(*theme.fg, 0.85)
+        _text(cr, body, pad, th + 0.4, 0.8, width=max(0.5, w - 2 * pad),
+              max_height=max(0.8, h - th - 0.6))
+        cr.restore()
+    if selected:
+        _resize_grip(cr, w, h, theme.selected)
+    cr.new_path()
+    cr.restore()
+
+
+def draw_textbox(cr, ann: Annotation, theme: Theme, selected: bool = False) -> None:
+    """Free text box in local units: box [0, w] x [0, h]."""
+    w, h = ann.size
+    pad = 0.2
+    cr.save()
+    cr.new_path()
+    if selected:
+        cr.rectangle(0, 0, w, h)
+        cr.set_source_rgba(*theme.selected, 0.06)
+        cr.fill_preserve()
+        cr.set_source_rgb(*theme.selected)
+        cr.set_line_width(0.07)
+        cr.set_dash([0.35, 0.2])
+        cr.stroke()
+        cr.set_dash([])
+    cr.save()
+    cr.rectangle(0, 0, w, h)
+    cr.clip()
+    size = max(0.3, float(ann.font_size or 1.0))
+    if ann.text:
+        cr.set_source_rgb(*theme.fg)
+        _text(cr, ann.text, pad, pad, size, width=max(0.5, w - 2 * pad),
+              max_height=max(size, h - 2 * pad))
+    else:
+        cr.set_source_rgba(*theme.fg, 0.35)
+        _text(cr, "Text", pad, pad, size, width=max(0.5, w - 2 * pad))
+    cr.restore()
+    if selected:
+        _resize_grip(cr, w, h, theme.selected)
+    cr.new_path()
+    cr.restore()
+
+
+def draw_table(cr, ann: Annotation, theme: Theme, selected: bool = False,
+               editing_cell=None) -> None:
+    """Table in local units: box [0, w] x [0, h]; rows TABLE_ROW_H tall."""
+    w, h = ann.size
+    rows, cols = ann.rows, ann.cols
+    widths = list(ann.col_widths)
+    xs = [0.0]
+    for cw in widths:
+        xs.append(xs[-1] + cw)
+    dark = _is_dark(theme)
+    line_col = _mix(theme.body, theme.fg, 0.30)
+    strong_col = _mix(theme.body, theme.fg, 0.55)
+    header = ann.header and rows > 0
+    cr.save()
+    cr.new_path()
+    # background
+    cr.rectangle(0, 0, w, h)
+    cr.set_source_rgb(*theme.body)
+    cr.fill()
+    if header:
+        cr.rectangle(0, 0, w, TABLE_ROW_H)
+        cr.set_source_rgb(*_mix(theme.body, theme.fg, 0.12 if dark else 0.08))
+        cr.fill()
+    # live input-state row
+    if ann.auto and 0 <= ann.active_row < rows and not (header and ann.active_row == 0):
+        y0 = ann.active_row * TABLE_ROW_H
+        cr.rectangle(0, y0, w, TABLE_ROW_H)
+        cr.set_source_rgba(*theme.glow, 0.30)
+        cr.fill()
+        cr.rectangle(0.04, y0 + 0.04, 0.22, TABLE_ROW_H - 0.08)
+        cr.set_source_rgb(*theme.wire_on)
+        cr.fill()
+    # grid lines
+    cr.set_source_rgb(*line_col)
+    cr.set_line_width(0.05)
+    for r in range(1, rows):
+        cr.move_to(0, r * TABLE_ROW_H)
+        cr.line_to(w, r * TABLE_ROW_H)
+    for c in range(1, cols):
+        if c == ann.split_col:
+            continue
+        cr.move_to(xs[c], 0)
+        cr.line_to(xs[c], h)
+    cr.stroke()
+    if header and rows > 1:   # firmer line under the header
+        cr.move_to(0, TABLE_ROW_H)
+        cr.line_to(w, TABLE_ROW_H)
+        cr.set_source_rgb(*strong_col)
+        cr.set_line_width(0.08)
+        cr.stroke()
+    if 0 < ann.split_col < cols:   # double line between inputs and outputs
+        sx = xs[ann.split_col]
+        cr.set_source_rgb(*strong_col)
+        cr.set_line_width(0.06)
+        for dx in (-0.09, 0.09):
+            cr.move_to(sx + dx, 0)
+            cr.line_to(sx + dx, h)
+        cr.stroke()
+    # cells
+    size = 0.9
+    inset = 0.2
+    for r, row in enumerate(ann.cells):
+        is_head = header and r == 0
+        for c in range(cols):
+            text = row[c] if c < len(row) else ""
+            if not text:
+                continue
+            x0, cw = xs[c], widths[c]
+            y0 = r * TABLE_ROW_H
+            bold = is_head
+            if ann.auto and not is_head and text == "1":
+                cr.set_source_rgb(*(theme.wire_on if dark
+                                    else _mix(theme.wire_on, (0, 0, 0), 0.08)))
+                bold = True
+            elif ann.auto and not is_head and text in ("0", "?"):
+                cr.set_source_rgb(*_mix(theme.fg, theme.body, 0.30))
+            else:
+                cr.set_source_rgb(*theme.fg)
+            cr.save()
+            cr.rectangle(x0, y0, cw, TABLE_ROW_H)
+            cr.clip()
+            _text(cr, text, x0 + inset, y0 + TABLE_ROW_H / 2, size, bold=bold,
+                  width=max(0.2, cw - 2 * inset), max_lines=1, ellipsize=True,
+                  align="center", anchor_y=0.5)
+            cr.restore()
+    # "live" marker (circular arrow) in the header's top-right corner
+    if ann.auto and header and cols:
+        cr.save()
+        cr.set_source_rgba(*theme.selected, 0.9)
+        cr.set_line_width(0.08)
+        cr.set_line_cap(cairo.LINE_CAP_ROUND)
+        cr.set_line_join(cairo.LINE_JOIN_ROUND)
+        cx, cy, rr = w - 0.42, 0.42, 0.22
+        a_end = math.radians(-60)
+        cr.arc(cx, cy, rr, 0.0, a_end)   # ~300 degree sweep ending top-right
+        cr.stroke()
+        ax, ay = cx + rr * math.cos(a_end), cy + rr * math.sin(a_end)
+        cr.move_to(ax - 0.14, ay - 0.06)
+        cr.line_to(ax + 0.02, ay + 0.02)
+        cr.line_to(ax + 0.04, ay - 0.16)
+        cr.stroke()
+        cr.restore()
+    # editing cell
+    if editing_cell is not None:
+        er, ec = editing_cell
+        if 0 <= er < rows and 0 <= ec < cols:
+            cr.rectangle(xs[ec] + 0.06, er * TABLE_ROW_H + 0.06,
+                         widths[ec] - 0.12, TABLE_ROW_H - 0.12)
+            cr.set_source_rgb(*theme.selected)
+            cr.set_line_width(0.12)
+            cr.stroke()
+    # outer border
+    cr.rectangle(0.04, 0.04, w - 0.08, h - 0.08)
+    cr.set_source_rgb(*(theme.selected if selected else _mix(theme.body, theme.fg, 0.6)))
+    cr.set_line_width(0.12 if selected else 0.08)
+    cr.stroke()
+    cr.new_path()
+    cr.restore()
+
+
+def draw_waypoint(cr, x: float, y: float, theme: Theme, powered: bool = False,
+                  active: bool = False) -> None:
+    """Handle at a wire bend; (x, y) in absolute grid units."""
+    col = theme.wire_on if powered else theme.wire_off
+    cr.save()
+    cr.new_path()
+    if active:
+        s = 0.5
+        cr.rectangle(x - s / 2, y - s / 2, s, s)
+        cr.set_source_rgb(*theme.background)
+        cr.fill_preserve()
+        cr.set_source_rgb(*theme.selected)
+        cr.set_line_width(0.08)
+        cr.stroke()
+        cr.arc(x, y, 0.1, 0, 2 * math.pi)
+        cr.set_source_rgb(*col)
+        cr.fill()
+    else:
+        cr.arc(x, y, 0.18, 0, 2 * math.pi)
+        cr.set_source_rgb(*col)
+        cr.fill()
+    cr.new_path()
+    cr.restore()
+
+
+def draw_label(cr, comp: Component, text: str, theme: Theme) -> None:
+    """Component label in the component's local units (box [0, w] x [0, h])."""
+    if not text:
+        return
+    w, h = comp.size
+    size = 0.9
+    cr.save()
+    cr.new_path()
+    cr.set_source_rgb(*_mix(theme.fg, theme.background, 0.15))
+    if comp.kind in SOURCE_KINDS:
+        _text(cr, text, -0.3, h / 2, size, bold=True, anchor_x=1.0, anchor_y=0.5)
+    elif comp.kind == Kind.LED:
+        _text(cr, text, w + 0.3, h / 2, size, bold=True, anchor_x=0.0, anchor_y=0.5)
+    else:
+        _text(cr, text, w / 2, -0.15, size, anchor_x=0.5, anchor_y=1.0)
+    cr.restore()
+
+
+def _draw_annotation_icon(cr, name, theme, width, height):
+    """Palette icons for the annotation tools, drawn in a 10 x 8 design box."""
+    bw, bh = 10.0, 8.0
+    pad = 0.08
+    scale = min(width * (1 - 2 * pad) / bw, height * (1 - 2 * pad) / bh)
+    if scale <= 0:
+        return
+    cr.save()
+    cr.translate((width - bw * scale) / 2, (height - bh * scale) / 2)
+    cr.scale(scale, scale)
+    lw = max(0.35, 1.3 / scale)
+    cr.new_path()
+    cr.set_line_cap(cairo.LINE_CAP_ROUND)
+    if name == "FRAME":
+        col = frame_color("yellow", theme)
+        _rounded_rect(cr, 0.5, 0.8, 9, 6.4, 0.8)
+        cr.set_source_rgba(*col, 0.18)
+        cr.fill()
+        cr.save()
+        cr.rectangle(0.5, 0.8, 9, 2.0)
+        cr.clip()
+        _rounded_rect(cr, 0.5, 0.8, 9, 6.4, 0.8)
+        cr.set_source_rgba(*col, 0.55)
+        cr.fill()
+        cr.restore()
+        _rounded_rect(cr, 0.5, 0.8, 9, 6.4, 0.8)
+        cr.set_source_rgb(*col)
+        cr.set_line_width(lw)
+        cr.stroke()
+        cr.set_source_rgb(*theme.fg)
+        cr.move_to(1.6, 1.8)
+        cr.line_to(5.0, 1.8)
+        cr.stroke()
+        cr.set_source_rgba(*theme.fg, 0.45)
+        for yy, x1 in ((4.0, 7.8), (5.6, 6.0)):
+            cr.move_to(1.6, yy)
+            cr.line_to(x1, yy)
+        cr.stroke()
+    elif name == "TEXT":
+        cr.set_source_rgb(*theme.fg)
+        _text(cr, "T", 3.2, 4.0, 7.0, bold=True, anchor_x=0.5, anchor_y=0.5)
+        cr.set_line_width(lw)
+        cr.set_source_rgba(*theme.fg, 0.5)
+        for yy, x1 in ((2.4, 9.3), (4.2, 9.3), (6.0, 8.0)):
+            cr.move_to(6.4, yy)
+            cr.line_to(x1, yy)
+        cr.stroke()
+    else:
+        truth = name == "TRUTH_TABLE"
+        x0, y0, tw, th = 0.5, 0.8, 9.0, 6.4
+        nr, nc = 4, 3
+        rh, cw = th / nr, tw / nc
+        cr.rectangle(x0, y0, tw, th)
+        cr.set_source_rgb(*theme.body)
+        cr.fill()
+        cr.rectangle(x0, y0, tw, rh)
+        cr.set_source_rgb(*_mix(theme.body, theme.fg, 0.18))
+        cr.fill()
+        if truth:   # highlighted active row + "1" cells
+            cr.rectangle(x0, y0 + 2 * rh, tw, rh)
+            cr.set_source_rgba(*theme.glow, 0.45)
+            cr.fill()
+            for (r, c) in ((2, 0), (2, 2), (3, 1)):
+                cr.rectangle(x0 + c * cw + cw * 0.3, y0 + r * rh + rh * 0.25,
+                             cw * 0.4, rh * 0.5)
+            cr.set_source_rgb(*theme.wire_on)
+            cr.fill()
+        cr.set_source_rgb(*_mix(theme.body, theme.fg, 0.45))
+        cr.set_line_width(lw * 0.7)
+        for r in range(1, nr):
+            cr.move_to(x0, y0 + r * rh)
+            cr.line_to(x0 + tw, y0 + r * rh)
+        for c in range(1, nc):
+            if truth and c == 2:
+                continue
+            cr.move_to(x0 + c * cw, y0)
+            cr.line_to(x0 + c * cw, y0 + th)
+        cr.stroke()
+        if truth:   # double line before the output column
+            cr.set_source_rgb(*theme.fg)
+            cr.set_line_width(lw * 0.6)
+            for dx in (-0.3, 0.3):
+                cr.move_to(x0 + 2 * cw + dx, y0)
+                cr.line_to(x0 + 2 * cw + dx, y0 + th)
+            cr.stroke()
+        cr.rectangle(x0, y0, tw, th)
+        cr.set_source_rgb(*theme.fg)
+        cr.set_line_width(lw)
+        cr.stroke()
+    cr.new_path()
     cr.restore()
