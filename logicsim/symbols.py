@@ -575,9 +575,58 @@ def draw_component(cr, comp: Component, style: str, theme: Theme,
                     selected, pressed, LINE_WIDTH)
 
 
+PULSE_SPACING = 8.0   # grid units between travelling pulses on a powered wire
+PULSE_SPEED = 2.5     # grid units per second (slow)
+PULSE_RADIUS = 0.7    # grid units
+PULSE_ALPHA = 0.55    # kept subtle on purpose
+
+
+def _point_along(points, dist):
+    """Point at arc length ``dist`` along a polyline (None if past the end)."""
+    for (ax, ay), (bx, by) in zip(points, points[1:]):
+        seg = math.hypot(bx - ax, by - ay)
+        if dist <= seg:
+            t = 0.0 if seg == 0 else dist / seg
+            return ax + (bx - ax) * t, ay + (by - ay) * t
+        dist -= seg
+    return None
+
+
+def draw_wire_pulses(cr, points, theme: Theme, time_s: float) -> None:
+    """Soft glowing pulses travelling along a powered wire from its source
+    (first point) towards its destination (last point), e.g. a lamp."""
+    if len(points) < 2:
+        return
+    total = sum(math.hypot(bx - ax, by - ay) for (ax, ay), (bx, by) in zip(points, points[1:]))
+    if total <= 0:
+        return
+    cr.save()
+    d = (time_s * PULSE_SPEED) % PULSE_SPACING
+    while d <= total:
+        pt = _point_along(points, d)
+        if pt is not None:
+            # fade in/out near the wire ends so pulses don't pop
+            edge = min(d, total - d)
+            fade = max(0.0, min(1.0, edge / 1.0))
+            x, y = pt
+            grad = cairo.RadialGradient(x, y, 0, x, y, PULSE_RADIUS)
+            grad.add_color_stop_rgba(0.0, *theme.glow, PULSE_ALPHA * fade)
+            grad.add_color_stop_rgba(0.45, *theme.glow, PULSE_ALPHA * 0.5 * fade)
+            grad.add_color_stop_rgba(1.0, *theme.glow, 0.0)
+            cr.set_source(grad)
+            cr.new_path()
+            cr.arc(x, y, PULSE_RADIUS, 0, 2 * math.pi)
+            cr.fill()
+        d += PULSE_SPACING
+    cr.new_path()
+    cr.restore()
+
+
 def draw_wire(cr, points: list[tuple[float, float]], powered: bool,
-              theme: Theme, selected: bool = False) -> None:
-    """Draw a polyline wire in the current (grid-unit) user space."""
+              theme: Theme, selected: bool = False, time_s: float | None = None) -> None:
+    """Draw a polyline wire in the current (grid-unit) user space. If the wire
+    is powered and ``time_s`` (animation clock in seconds) is given, slow soft
+    pulses travel along it from source to destination."""
     if len(points) < 2:
         return
     cr.save()
@@ -608,6 +657,8 @@ def draw_wire(cr, points: list[tuple[float, float]], powered: bool,
         cr.set_source_rgb(*theme.wire_on)
         cr.set_line_width(0.14)
         cr.stroke()
+        if time_s is not None:
+            draw_wire_pulses(cr, points, theme, time_s)
     else:
         path()
         cr.set_source_rgb(*theme.wire_off)
