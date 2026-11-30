@@ -14,3 +14,10 @@ Interactive logic gate simulator built with Python, GTK4 and libadwaita (PyGObje
 - Feedback loops (e.g. SR latches) work; oscillating circuits are flagged in the status bar
 
 Code: `logicsim/model.py` (simulation, no GTK), `logicsim/symbols.py` (cairo symbols), `logicsim/app.py` (UI).
+
+## Install
+
+    ./install.sh              # per-user, into ~/.local (no root)
+    ./install.sh --uninstall
+
+Then run `logic-gate-simulator` or open "Logic Gate Simulator" from the app menu.

@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Logic Gate Simulator
+Comment=Build and simulate logic gate circuits (US and EU symbols)
+Exec=logic-gate-simulator %f
+Icon=de.local.LogicGateSimulator
+Terminal=false
+Categories=Education;Electronics;GTK;
+Keywords=logic;gate;circuit;AND;OR;XOR;simulator;
+StartupWMClass=de.local.LogicGateSimulator
