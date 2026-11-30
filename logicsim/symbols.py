@@ -694,7 +694,8 @@ def draw_palette_icon(cr, kind, style: str, theme: Theme,
                       width: float, height: float) -> None:
     """Small icon of ``kind`` fitted (centred) into a width x height pixel box
     whose top-left is the current origin. ``kind`` is a gate ``Kind`` or one
-    of the annotation tool names "FRAME", "TEXT", "TABLE", "TRUTH_TABLE"."""
+    of the annotation tool names "FRAME", "TEXT", "TABLE", "TRUTH_TABLE",
+    "DESIGN_TABLE"."""
     name = getattr(kind, "value", kind)
     if name in ANNOTATION_ICON_KINDS:
         _draw_annotation_icon(cr, name, theme, width, height)
@@ -720,7 +721,7 @@ def draw_palette_icon(cr, kind, style: str, theme: Theme,
 # --------------------------------------------------------------------------
 FRAME_TITLE_H = 2.0      # grid units: height of a comment frame's title bar (drag handle)
 RESIZE_HANDLE = 1.0      # grid units: size of the square resize grip (bottom-right corner)
-ANNOTATION_ICON_KINDS = ("FRAME", "TEXT", "TABLE", "TRUTH_TABLE")
+ANNOTATION_ICON_KINDS = ("FRAME", "TEXT", "TABLE", "TRUTH_TABLE", "DESIGN_TABLE")
 
 FONT_FAMILY = "Sans"
 _PK = 64.0               # Pango is laid out at 64x so hinting/rounding stays negligible
@@ -755,7 +756,7 @@ _FONT_OPTIONS = _font_options()
 
 
 def _make_layout(cr, text, size, bold=False, width=None, max_lines=0,
-                 align=Pango.Alignment.LEFT, ellipsize=False, max_height=None):
+                 align=Pango.Alignment.LEFT, ellipsize=False, max_height=None, italic=False):
     """Pango layout for ``text`` in a context already scaled by 1/_PK."""
     layout = PangoCairo.create_layout(cr)
     PangoCairo.context_set_font_options(layout.get_context(), _FONT_OPTIONS)
@@ -763,6 +764,8 @@ def _make_layout(cr, text, size, bold=False, width=None, max_lines=0,
     desc = Pango.FontDescription.from_string(FONT_FAMILY)
     desc.set_absolute_size(size * _PK * Pango.SCALE)
     desc.set_weight(Pango.Weight.BOLD if bold else Pango.Weight.NORMAL)
+    if italic:
+        desc.set_style(Pango.Style.ITALIC)
     layout.set_font_description(desc)
     if width is not None:
         layout.set_width(max(1, int(width * _PK * Pango.SCALE)))
@@ -780,7 +783,8 @@ def _make_layout(cr, text, size, bold=False, width=None, max_lines=0,
 
 
 def _text(cr, text, x, y, size, *, bold=False, width=None, max_lines=0,
-          align="left", ellipsize=False, anchor_x=0.0, anchor_y=0.0, max_height=None):
+          align="left", ellipsize=False, anchor_x=0.0, anchor_y=0.0, max_height=None,
+          italic=False):
     """Draw ``text`` with Pango in grid units using the current source.
 
     (x, y) is the anchor point; ``anchor_x``/``anchor_y`` in [0, 1] pick which
@@ -795,7 +799,7 @@ def _text(cr, text, x, y, size, *, bold=False, width=None, max_lines=0,
     cr.translate(x, y)
     cr.scale(1 / _PK, 1 / _PK)
     layout = _make_layout(cr, text, size, bold, width, max_lines, pal, ellipsize,
-                          max_height)
+                          max_height, italic)
     _ink, logical = layout.get_extents()
     lw = (width * _PK) if width is not None else logical.width / Pango.SCALE
     lh = logical.height / Pango.SCALE
@@ -913,10 +917,49 @@ def draw_textbox(cr, ann: Annotation, theme: Theme, selected: bool = False) -> N
     cr.restore()
 
 
+ERROR_RGB = (0.86, 0.20, 0.20)
+DONT_CARE_CELLS = ("x", "X", "-", "?", "*")
+
+
+def _gate_glyph(cr, x, y, w, h, color, lw):
+    """Tiny AND gate (D shape with an input pair and an output stub) in the
+    box (x, y, w, h); used to mark design tables."""
+    r = h / 2
+    bx0 = x + w * 0.22
+    bx1 = max(bx0, x + w * 0.84 - r)
+    cr.save()
+    cr.set_source_rgb(*color)
+    cr.set_line_width(lw)
+    cr.set_line_cap(cairo.LINE_CAP_ROUND)
+    cr.set_line_join(cairo.LINE_JOIN_ROUND)
+    cr.move_to(bx0, y)
+    cr.line_to(bx1, y)
+    cr.arc(bx1, y + r, r, -math.pi / 2, math.pi / 2)
+    cr.line_to(bx0, y + h)
+    cr.close_path()
+    cr.stroke()
+    for fy in (0.3, 0.7):
+        cr.move_to(x, y + h * fy)
+        cr.line_to(bx0, y + h * fy)
+    cr.move_to(bx1 + r, y + r)
+    cr.line_to(x + w, y + r)
+    cr.stroke()
+    cr.restore()
+
+
 def draw_table(cr, ann: Annotation, theme: Theme, selected: bool = False,
-               editing_cell=None) -> None:
-    """Table in local units: box [0, w] x [0, h]; rows TABLE_ROW_H tall."""
+               editing_cell=None, active_row=None) -> None:
+    """Table in local units: box [0, w] x [0, h]; rows TABLE_ROW_H tall.
+
+    ``active_row`` highlights that row (the current input state); by default
+    live truth tables use their own ``ann.active_row``. Design tables
+    (``ann.synth``) get coloured output cells, a gate marker in the header
+    and, if their last build failed, a red border and the error below."""
     w, h = ann.size
+    synth = getattr(ann, "synth", False)
+    synth_error = synth and not getattr(ann, "synth_ok", True)
+    if active_row is None:
+        active_row = ann.active_row if ann.auto else -1
     rows, cols = ann.rows, ann.cols
     widths = list(ann.col_widths)
     xs = [0.0]
@@ -936,9 +979,14 @@ def draw_table(cr, ann: Annotation, theme: Theme, selected: bool = False,
         cr.rectangle(0, 0, w, TABLE_ROW_H)
         cr.set_source_rgb(*_mix(theme.body, theme.fg, 0.12 if dark else 0.08))
         cr.fill()
+    if synth and 0 < ann.split_col < cols and rows > 1:   # tinted, clickable output cells
+        y_top = TABLE_ROW_H if header else 0.0
+        cr.rectangle(xs[ann.split_col], y_top, w - xs[ann.split_col], h - y_top)
+        cr.set_source_rgba(*frame_color("green", theme), 0.10 if dark else 0.07)
+        cr.fill()
     # live input-state row
-    if ann.auto and 0 <= ann.active_row < rows and not (header and ann.active_row == 0):
-        y0 = ann.active_row * TABLE_ROW_H
+    if 0 <= active_row < rows and not (header and active_row == 0):
+        y0 = active_row * TABLE_ROW_H
         cr.rectangle(0, y0, w, TABLE_ROW_H)
         cr.set_source_rgba(*theme.glow, 0.30)
         cr.fill()
@@ -983,11 +1031,16 @@ def draw_table(cr, ann: Annotation, theme: Theme, selected: bool = False,
             x0, cw = xs[c], widths[c]
             y0 = r * TABLE_ROW_H
             bold = is_head
-            if ann.auto and not is_head and text == "1":
+            italic = False
+            value_cell = not is_head and (ann.auto or (synth and c >= ann.split_col))
+            if value_cell and text.strip() == "1":
                 cr.set_source_rgb(*(theme.wire_on if dark
                                     else _mix(theme.wire_on, (0, 0, 0), 0.08)))
                 bold = True
-            elif ann.auto and not is_head and text in ("0", "?"):
+            elif value_cell and text.strip() in DONT_CARE_CELLS:
+                cr.set_source_rgb(*_mix(theme.fg, theme.body, 0.40))
+                italic = synth
+            elif value_cell and text.strip() == "0":
                 cr.set_source_rgb(*_mix(theme.fg, theme.body, 0.30))
             else:
                 cr.set_source_rgb(*theme.fg)
@@ -996,8 +1049,12 @@ def draw_table(cr, ann: Annotation, theme: Theme, selected: bool = False,
             cr.clip()
             _text(cr, text, x0 + inset, y0 + TABLE_ROW_H / 2, size, bold=bold,
                   width=max(0.2, cw - 2 * inset), max_lines=1, ellipsize=True,
-                  align="center", anchor_y=0.5)
+                  align="center", anchor_y=0.5, italic=italic)
             cr.restore()
+    # "design" marker (tiny gate) just above the top-right corner, clear of
+    # the header text
+    if synth:
+        _gate_glyph(cr, w - 1.0, -0.72, 0.9, 0.55, frame_color("green", theme), 0.09)
     # "live" marker (circular arrow) in the header's top-right corner
     if ann.auto and header and cols:
         cr.save()
@@ -1026,9 +1083,17 @@ def draw_table(cr, ann: Annotation, theme: Theme, selected: bool = False,
             cr.stroke()
     # outer border
     cr.rectangle(0.04, 0.04, w - 0.08, h - 0.08)
-    cr.set_source_rgb(*(theme.selected if selected else _mix(theme.body, theme.fg, 0.6)))
-    cr.set_line_width(0.12 if selected else 0.08)
+    if synth_error:
+        cr.set_source_rgb(*ERROR_RGB)
+        cr.set_line_width(0.16)
+    else:
+        cr.set_source_rgb(*(theme.selected if selected else _mix(theme.body, theme.fg, 0.6)))
+        cr.set_line_width(0.12 if selected else 0.08)
     cr.stroke()
+    if synth_error and ann.synth_info:   # error message just below the table
+        cr.set_source_rgb(*(_mix(ERROR_RGB, (1, 1, 1), 0.2) if dark else ERROR_RGB))
+        _text(cr, "\u26a0 " + ann.synth_info, 0.1, h + 0.3, 0.8, bold=True,
+              width=max(w, 14.0), max_lines=3, ellipsize=True)
     cr.new_path()
     cr.restore()
 
@@ -1123,6 +1188,45 @@ def _draw_annotation_icon(cr, name, theme, width, height):
             cr.move_to(6.4, yy)
             cr.line_to(x1, yy)
         cr.stroke()
+    elif name == "DESIGN_TABLE":
+        # small truth table -> arrow -> gate
+        x0, y0, tw, th = 0.3, 1.0, 4.6, 6.0
+        nr = 4
+        rh, cw = th / nr, tw / 2
+        cr.rectangle(x0, y0, tw, th)
+        cr.set_source_rgb(*theme.body)
+        cr.fill()
+        cr.rectangle(x0, y0, tw, rh)
+        cr.set_source_rgb(*_mix(theme.body, theme.fg, 0.18))
+        cr.fill()
+        for r in (1, 3):
+            cr.rectangle(x0 + cw + cw * 0.3, y0 + r * rh + rh * 0.25, cw * 0.4, rh * 0.5)
+        cr.set_source_rgb(*theme.wire_on)
+        cr.fill()
+        cr.set_source_rgb(*_mix(theme.body, theme.fg, 0.45))
+        cr.set_line_width(lw * 0.7)
+        for r in range(1, nr):
+            cr.move_to(x0, y0 + r * rh)
+            cr.line_to(x0 + tw, y0 + r * rh)
+        cr.move_to(x0 + cw, y0)
+        cr.line_to(x0 + cw, y0 + th)
+        cr.stroke()
+        cr.rectangle(x0, y0, tw, th)
+        cr.set_source_rgb(*theme.fg)
+        cr.set_line_width(lw)
+        cr.stroke()
+        green = frame_color("green", theme)
+        cr.set_source_rgb(*green)   # arrow
+        cr.set_line_width(lw)
+        cr.set_line_join(cairo.LINE_JOIN_ROUND)
+        cr.move_to(5.3, 4.0)
+        cr.line_to(6.5, 4.0)
+        cr.stroke()
+        cr.move_to(6.0, 3.4)
+        cr.line_to(6.6, 4.0)
+        cr.line_to(6.0, 4.6)
+        cr.stroke()
+        _gate_glyph(cr, 6.7, 2.6, 3.1, 2.8, theme.fg, lw)
     else:
         truth = name == "TRUTH_TABLE"
         x0, y0, tw, th = 0.5, 0.8, 9.0, 6.4

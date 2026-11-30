@@ -26,6 +26,7 @@ except (ValueError, ImportError):
     Adw = None
 
 from . import symbols  # noqa: E402
+from . import synth  # noqa: E402
 from .model import (  # noqa: E402
     FRAME_COLORS, MAX_INPUTS, MIN_INPUTS, MULTI_INPUT_KINDS, SOURCE_KINDS,
     Annotation, AnnotationKind, Circuit, Component, Kind, Wire,
@@ -59,7 +60,12 @@ ANNOTATION_TOOLS = [
     ("TEXT", "Text"),
     ("TABLE", "Table"),
     ("TRUTH_TABLE", "Truth Table"),
+    ("DESIGN_TABLE", "Design Table"),
 ]
+MAX_SYNTH_OUTPUTS = 8
+_IN_ONE = ("1", "h", "true", "t")      # design table input cells, as synth.parse_table
+_IN_ZERO = ("0", "l", "false", "f")
+DEFAULT_SYNTH_SIZE = (2, 1)   # inputs, outputs of a new design table
 ANNOTATION_TOOL_NAMES = {name for name, _ in ANNOTATION_TOOLS}
 IO_KINDS = {Kind.SWITCH, Kind.BUTTON, Kind.LED}
 FONT_SIZE_RANGE = (0.6, 4.0)
@@ -96,6 +102,17 @@ HELP_MARKUP = """<b>Controls</b>
   columns and widths
 <b>Truth table</b>  updates live from switches/buttons
   (inputs) and LEDs (outputs)
+
+<b>Design table</b>  truth table → circuit
+  add it from the palette and pick the number of
+  inputs and outputs; click an output cell to cycle
+  0 → 1 → x (don't care) and the circuit (switches,
+  gates, LEDs) is rebuilt next to the table at once.
+  Double-click a cell to type (header names become
+  the switch/LED labels). Right-click: inputs/outputs,
+  rebuild, detach (keep the circuit, stop updating)
+  or delete. The row of the current switch state is
+  highlighted; a red border means the table is invalid.
 
 <b>Grid</b>  everything snaps to the grid (1, 2 or 4 units,
   grid menu in the header); hold Alt while dragging
@@ -431,6 +448,38 @@ class SceneView:
             return ann, "body"
         return None
 
+    def synth_output_cell(self, gx, gy):
+        """(ann, row, col) if the point is on an output value cell of a design
+        table (the cells a click cycles 0 → 1 → x), else None."""
+        note = self.note_at(gx, gy)
+        if note is None or not note[0].synth:
+            return None
+        ann = note[0]
+        cell = ann.cell_at(gx, gy)
+        if cell is None or cell[0] < 1 or cell[1] < ann.split_col:
+            return None
+        return ann, cell[0], cell[1]
+
+    def synth_active_row(self, ann: Annotation) -> int:
+        """Row of a design table matching the current state of the switches
+        built from it (in input order), or -1."""
+        comps = self.circuit.components
+        switches = [comps[i] for i in ann.generated
+                    if i in comps and comps[i].kind == Kind.SWITCH]
+        n = ann.split_col
+        if not ann.synth or n < 1 or len(switches) != n:
+            return -1
+        state = [bool(sw.state) for sw in switches]
+        for r in range(1, ann.rows):
+            cells = [(ann.cells[r][i] if i < len(ann.cells[r]) else "").strip().lower()
+                     for i in range(n)]
+            if all(c == "" for c in cells):
+                continue
+            if all(c in synth.DONT_CARE or c in (_IN_ONE if v else _IN_ZERO)
+                   for c, v in zip(cells, state)):
+                return r
+        return -1
+
     @staticmethod
     def _on_grip(ann: Annotation, gx, gy) -> bool:
         w, h = ann.size
@@ -439,15 +488,20 @@ class SceneView:
             ann.y + h - s - 0.15 <= gy <= ann.y + h + 0.15
 
     def find_free_spot(self, kind, view_w: float, view_h: float,
-                       exclude_ann: int | None = None) -> tuple[int, int]:
+                       exclude_ann: int | None = None,
+                       near: tuple[float, float] | None = None,
+                       beyond_view: bool = False) -> tuple[int, int]:
         """Grid position near the centre of the visible area where a new item
         does not overlap existing ones. ``kind`` is a component ``Kind`` or an
-        explicit (w, h) size (used for annotations)."""
+        explicit (w, h) size (used for annotations). ``near`` (grid point)
+        replaces the view centre as the preferred centre. With ``beyond_view``
+        a full view falls back to a spot right of everything (else: centre)."""
         is_ann = isinstance(kind, tuple)
         w, h = kind if is_ann else Component(0, kind).size
         gx0, gy0 = self.to_grid(0, 0)
         gx1, gy1 = self.to_grid(view_w, view_h)
-        cx, cy = (gx0 + gx1) / 2 - w / 2, (gy0 + gy1) / 2 - h / 2
+        cx, cy = near if near is not None else ((gx0 + gx1) / 2, (gy0 + gy1) / 2)
+        cx, cy = cx - w / 2, cy - h / 2
         boxes = [comp_box(c) for c in self.circuit.components.values()]
         boxes += [ann_box(a) for a in self.circuit.annotations.values()
                   if a.id != exclude_ann and (is_ann or a.kind != AnnotationKind.FRAME)]
@@ -460,6 +514,9 @@ class SceneView:
         for x, y in candidates:
             if not any(_boxes_overlap((x, y, w, h), b, 2, 1) for b in boxes):
                 return x, y
+        if beyond_view and boxes:
+            right = max(b[0] + b[2] for b in boxes)
+            return snap_value(right + 4 + step, step), self.snap(cy)
         return self.snap(cx), self.snap(cy)
 
     # ---- rendering --------------------------------------------------------
@@ -526,7 +583,9 @@ class SceneView:
                 symbols.draw_textbox(cr, ann, theme, selected=selected)
             else:
                 cell = editing[1:] if editing is not None and editing[0] == ann.id else None
-                symbols.draw_table(cr, ann, theme, selected=selected, editing_cell=cell)
+                active = self.synth_active_row(ann) if ann.synth else None
+                symbols.draw_table(cr, ann, theme, selected=selected, editing_cell=cell,
+                                   active_row=active)
             cr.restore()
 
         drag = self.wire_drag
@@ -615,6 +674,8 @@ class CircuitCanvas(Gtk.DrawingArea, SceneView):
         Gtk.DrawingArea.__init__(self)
         self.init_scene(circuit)
         self.on_changed = None         # callback(), set by the window
+        self.on_synth_built = None     # callback(ann) after a design table (re)build
+        self._last_cycle = None        # (ann id, row, col, old text) of the last click-cycle
         # None | "pan" | "move" | "wire" | "waypoint" | "ann_move" | "frame_move" | "resize"
         self._mode = None
         self._press = (0.0, 0.0)
@@ -803,6 +864,8 @@ class CircuitCanvas(Gtk.DrawingArea, SceneView):
             ann = c.add_table(0, 0, 3, 3)
         elif tool == "TRUTH_TABLE":
             ann = c.add_truth_table(0, 0)
+        elif tool == "DESIGN_TABLE":
+            return self.place_design_table(*DEFAULT_SYNTH_SIZE, center=center)
         else:
             raise ValueError(tool)
         w, h = ann.size
@@ -813,6 +876,111 @@ class CircuitCanvas(Gtk.DrawingArea, SceneView):
         self.selection = ("ann", ann.id)
         self.changed()
         return ann
+
+    # ---- design tables (truth table -> circuit) ---------------------------
+    def place_design_table(self, n_inputs: int, n_outputs: int,
+                           center: tuple[float, float] | None = None) -> Annotation:
+        """Add a design table and build its circuit, at a free spot with room
+        for the circuit on its right, near the view centre or ``center``
+        (grid units, e.g. the drop point)."""
+        scratch = Circuit()   # measure table + built circuit without touching ours
+        probe = scratch.add_synth_table(0, 0, n_inputs, n_outputs)
+        boxes = [comp_box(c) for c in scratch.components.values()]
+        boxes += [ann_box(a) for a in scratch.annotations.values()]
+        x0 = min(b[0] for b in boxes)
+        y0 = min(b[1] for b in boxes)
+        w = max(b[0] + b[2] for b in boxes) - x0
+        h = max(b[1] + b[3] for b in boxes) - y0
+        # leave some slack: the circuit widens/grows as outputs are filled in
+        w += 4 + min(2 ** probe.split_col, 16)
+        h += 3
+        # (a drop point is only a preference: the built circuit must not land on
+        # top of existing parts)
+        vw, vh = self._view_size()
+        x, y = self.find_free_spot((w, h), vw, vh, near=center, beyond_view=True)
+        ann = self.circuit.add_synth_table(x - x0, y - y0, n_inputs, n_outputs)
+        sx0, sy0 = self.to_screen(ann.x, ann.y)
+        sx1, sy1 = self.to_screen(ann.x + ann.size[0], ann.y + ann.size[1])
+        if sx0 < 0 or sy0 < 0 or sx1 > vw or sy1 > vh:   # placed off-screen: show it
+            self.offset = [self.offset[0] - sx0 + 2 * self.ppu,
+                           self.offset[1] - sy0 + 2 * self.ppu]
+        self.selection = ("ann", ann.id)
+        self.changed()
+        if self.on_synth_built:
+            self.on_synth_built(ann)
+        return ann
+
+    def rebuild_synth(self, ann: Annotation) -> bool:
+        """Rebuild the circuit of a design table, redraw and notify."""
+        if not ann.synth or ann.id not in self.circuit.annotations:
+            return False
+        ok = self.circuit.build_from_table(ann)
+        self.changed()
+        if self.on_synth_built:
+            self.on_synth_built(ann)
+        return ok
+
+    def cycle_output_cell(self, ann: Annotation, row: int, col: int) -> str:
+        """Click on a design table output cell: 0 → 1 → x → 0, then rebuild."""
+        old = ann.cells[row][col]
+        cur = old.strip().lower()
+        if cur in synth.ONE:
+            new = "x"
+        elif cur in synth.DONT_CARE:
+            new = "0"
+        else:
+            new = "1"
+        ann.set_cell(row, col, new)
+        self._last_cycle = (ann.id, row, col, old)
+        self.rebuild_synth(ann)
+        return new
+
+    def request_design_table(self, center: tuple[float, float] | None = None) -> None:
+        """Popover asking for the number of inputs/outputs of a new design
+        table; ``center`` (grid units) is where it was dropped, if anywhere."""
+        self.close_popover()
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        _margins(box, 10)
+        title = Gtk.Label(label="New design table", xalign=0)
+        title.add_css_class("heading")
+        box.append(title)
+        hint = Gtk.Label(label="Fill in the outputs and the circuit is\nbuilt next to the table.",
+                         xalign=0)
+        hint.add_css_class("dim-label")
+        hint.add_css_class("caption")
+        box.append(hint)
+        grid = Gtk.Grid(column_spacing=12, row_spacing=6)
+        spins = []
+        for i, (label, hi, value) in enumerate(
+                (("Inputs", synth.MAX_SYNTH_INPUTS, DEFAULT_SYNTH_SIZE[0]),
+                 ("Outputs", MAX_SYNTH_OUTPUTS, DEFAULT_SYNTH_SIZE[1]))):
+            grid.attach(Gtk.Label(label=label, xalign=0, hexpand=True), 0, i, 1, 1)
+            spin = Gtk.SpinButton.new_with_range(1, hi, 1)
+            spin.set_value(value)
+            grid.attach(spin, 1, i, 1, 1)
+            spins.append(spin)
+        box.append(grid)
+        create = Gtk.Button(label="Create")
+        create.add_css_class("suggested-action")
+        box.append(create)
+
+        def on_create(*_a):
+            n_in, n_out = (int(sp.get_value()) for sp in spins)
+            self.close_popover()
+            self.place_design_table(n_in, n_out, center)
+        create.connect("clicked", on_create)
+        for spin in spins:
+            spin.connect("activate", on_create)
+        self._design_request = {"spins": spins, "create": on_create}   # for tests
+        rect = Gdk.Rectangle()
+        if center is not None:
+            px, py = self.to_screen(*center)
+        else:
+            vw, vh = self._view_size()
+            px, py = vw / 2, vh / 3
+        rect.x, rect.y, rect.width, rect.height = int(px), int(py), 1, 1
+        self._show_popover(box, rect)
+        spins[0].grab_focus()
 
     def delete_selection(self) -> bool:
         sel = self.selection
@@ -910,6 +1078,12 @@ class CircuitCanvas(Gtk.DrawingArea, SceneView):
             self.selection = ("ann", ann.id)
             if ann.kind == AnnotationKind.TABLE:
                 cell = ann.cell_at(gx, gy)
+                last = self._last_cycle
+                if ann.synth and cell is not None and last is not None \
+                        and last[:3] == (ann.id, *cell):
+                    # the first click of this double-click cycled the cell: undo it
+                    ann.set_cell(cell[0], cell[1], last[3])
+                    self.rebuild_synth(ann)
                 if cell is not None:
                     self.open_cell_editor(ann, *cell)
             else:
@@ -980,8 +1154,11 @@ class CircuitCanvas(Gtk.DrawingArea, SceneView):
         self._mode = None
         gx, gy = self.to_grid(x, y)
         if time is not None and self._is_double_click(time, x, y):
-            if self.handle_double_click(gx, gy):
+            handled = self.handle_double_click(gx, gy)
+            self._last_cycle = None
+            if handled:
                 return
+        self._last_cycle = None
 
         hit = self.waypoint_at(gx, gy, self.active_wires())
         if hit is not None:
@@ -1143,6 +1320,10 @@ class CircuitCanvas(Gtk.DrawingArea, SceneView):
                 self.circuit.toggle(comp.id)
         if mode == "move" and self._moved:
             self.circuit.refresh_truth_tables()   # input/output order is by position
+        if mode == "ann_move" and not self._moved:
+            hit = self.synth_output_cell(*self.to_grid(*self._press))
+            if hit is not None and hit[0].id == self._drag_ann:
+                self.cycle_output_cell(*hit)
         self._release_button()
         self._frame_contents = None
         self._drag_wp = None
@@ -1197,6 +1378,8 @@ class CircuitCanvas(Gtk.DrawingArea, SceneView):
             return "crosshair"
         note = self.note_at(gx, gy)
         if note is not None:
+            if self.synth_output_cell(gx, gy) is not None:
+                return "pointer"
             return "se-resize" if note[1] == "resize" else "grab"
         comp = self.component_at(gx, gy)
         if comp is not None:
@@ -1256,6 +1439,9 @@ class CircuitCanvas(Gtk.DrawingArea, SceneView):
     # ---- palette drag and drop -------------------------------------------
     def _on_drop(self, target, value, x, y):
         gx, gy = self.to_grid(x, y)
+        if value == "DESIGN_TABLE":
+            self.request_design_table((gx, gy))
+            return True
         if value in ANNOTATION_TOOL_NAMES:
             self.add_annotation(value, (gx, gy))
             return True
@@ -1471,7 +1657,10 @@ class CircuitCanvas(Gtk.DrawingArea, SceneView):
         text = st["entry"].get_text()
         if text != ann.cells[st["row"]][st["col"]]:   # untouched truth tables stay live
             ann.set_cell(st["row"], st["col"], text)
-            self.changed()
+            if ann.synth:
+                self.rebuild_synth(ann)
+            else:
+                self.changed()
 
     def _finish_cell_edit(self, commit: bool) -> None:
         if self._cell_edit is None:
@@ -1633,24 +1822,28 @@ class CircuitCanvas(Gtk.DrawingArea, SceneView):
         if ann.auto:
             self._menu_item(box, "Refresh", op(self.circuit.refresh_truth_tables))
             box.append(Gtk.Separator())
+        if ann.synth:
+            self._synth_menu(box, ann)
         self._menu_item(box, "Edit cell…", lambda: self.open_cell_editor(ann, row, col))
-        box.append(Gtk.Separator())
-        self._menu_item(box, "Insert row above", op(lambda: ann.add_row(row)))
-        self._menu_item(box, "Insert row below", op(lambda: ann.add_row(row + 1)))
-        if ann.rows > 1:
-            self._menu_item(box, "Delete row", op(lambda: ann.remove_row(row)))
-        box.append(Gtk.Separator())
-        self._menu_item(box, "Insert column left", op(lambda: ann.add_col(col)))
-        self._menu_item(box, "Insert column right", op(lambda: ann.add_col(col + 1)))
-        if ann.cols > 1:
-            self._menu_item(box, "Delete column", op(lambda: ann.remove_col(col)))
+        if not ann.synth:   # a design table's rows/columns follow its inputs/outputs
+            box.append(Gtk.Separator())
+            self._menu_item(box, "Insert row above", op(lambda: ann.add_row(row)))
+            self._menu_item(box, "Insert row below", op(lambda: ann.add_row(row + 1)))
+            if ann.rows > 1:
+                self._menu_item(box, "Delete row", op(lambda: ann.remove_row(row)))
+            box.append(Gtk.Separator())
+            self._menu_item(box, "Insert column left", op(lambda: ann.add_col(col)))
+            self._menu_item(box, "Insert column right", op(lambda: ann.add_col(col + 1)))
+            if ann.cols > 1:
+                self._menu_item(box, "Delete column", op(lambda: ann.remove_col(col)))
 
         width_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
         _margins(width_row, 4)
         width_lbl = Gtk.Label(hexpand=True, xalign=0)
 
         def show_width():
-            width_lbl.set_text(f"Column width  {ann.col_widths[col]}")
+            if col < ann.cols:
+                width_lbl.set_text(f"Column width  {ann.col_widths[col]}")
         show_width()
         width_row.append(width_lbl)
         for text, delta in (("−", -1), ("+", 1)):
@@ -1674,7 +1867,65 @@ class CircuitCanvas(Gtk.DrawingArea, SceneView):
             self.changed()
         header.connect("toggled", on_header)
         box.append(header)
-        self._menu_item(box, "Delete table", self._delete_ann_cb(ann), destructive=True)
+        if ann.synth:
+            self._menu_item(box, "Delete table and circuit",
+                            lambda: self.delete_design_table(ann, keep_circuit=False),
+                            destructive=True)
+            self._menu_item(box, "Delete table only",
+                            lambda: self.delete_design_table(ann, keep_circuit=True),
+                            destructive=True)
+        else:
+            self._menu_item(box, "Delete table", self._delete_ann_cb(ann), destructive=True)
+
+    def _synth_menu(self, box: Gtk.Box, ann: Annotation) -> None:
+        """Design table part of the table menu: size, rebuild, detach."""
+        grid = Gtk.Grid(column_spacing=12, row_spacing=4)
+        _margins(grid, 4)
+        spins = []
+        n_out = ann.cols - ann.split_col
+        for i, (label, hi, value) in enumerate(
+                (("Inputs", synth.MAX_SYNTH_INPUTS, ann.split_col),
+                 ("Outputs", MAX_SYNTH_OUTPUTS, n_out))):
+            grid.attach(Gtk.Label(label=label, xalign=0, hexpand=True), 0, i, 1, 1)
+            spin = Gtk.SpinButton.new_with_range(1, hi, 1)
+            spin.set_value(max(1, value))
+            grid.attach(spin, 1, i, 1, 1)
+            spins.append(spin)
+
+        def on_count(_sp):
+            n_i, n_o = (int(sp.get_value()) for sp in spins)
+            if ann.id in self.circuit.annotations and ann.synth and \
+                    (n_i, n_o) != (ann.split_col, ann.cols - ann.split_col):
+                self.resize_design_table(ann, n_i, n_o)
+        for spin in spins:
+            spin.connect("value-changed", on_count)
+        box.append(grid)
+        self._menu_item(box, "Rebuild circuit", lambda: self.rebuild_synth(ann))
+        self._menu_item(box, "Detach circuit (stop updating)",
+                        lambda: self.detach_design_table(ann))
+        box.append(Gtk.Separator())
+
+    def resize_design_table(self, ann: Annotation, n_inputs: int, n_outputs: int) -> None:
+        self.circuit.resize_synth_table(ann, n_inputs, n_outputs)   # rebuilds
+        self.changed()
+        if self.on_synth_built:
+            self.on_synth_built(ann)
+
+    def detach_design_table(self, ann: Annotation) -> None:
+        self.circuit.detach_synth(ann)
+        self.changed()
+
+    def delete_design_table(self, ann: Annotation, keep_circuit: bool) -> None:
+        if self.editing_cell is not None and self.editing_cell[0] == ann.id:
+            self.close_popover()
+        if keep_circuit:
+            self.circuit.detach_synth(ann)
+        else:
+            self.circuit.remove_generated(ann)
+        self.circuit.remove_annotation(ann.id)
+        self.circuit.topology_changed()
+        self.selection = None
+        self.changed()
 
 
 # --------------------------------------------------------------------------
@@ -1732,6 +1983,8 @@ class MainWindow(Gtk.ApplicationWindow):
 
         self.canvas = CircuitCanvas(make_demo_circuit())
         self.canvas.on_changed = self._update_status
+        self.canvas.on_synth_built = self._on_synth_built
+        self._toast = None
         self._settings = load_settings()
         self.canvas.set_grid(self._settings["grid_step"], self._settings["snap"],
                              self._settings["show_grid"])
@@ -1751,7 +2004,15 @@ class MainWindow(Gtk.ApplicationWindow):
         body = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL)
         body.append(self._build_palette())
         body.append(Gtk.Separator(orientation=Gtk.Orientation.VERTICAL))
-        body.append(self.canvas)
+        if Adw is not None:   # build results pop up as toasts over the canvas
+            self.toasts = Adw.ToastOverlay()
+            self.toasts.set_child(self.canvas)
+            self.toasts.set_hexpand(True)
+            self.toasts.set_vexpand(True)
+            body.append(self.toasts)
+        else:
+            self.toasts = None
+            body.append(self.canvas)
 
         root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
         root.append(body)
@@ -1919,7 +2180,9 @@ class MainWindow(Gtk.ApplicationWindow):
         btn = Gtk.Button(child=inner, tooltip_text=f"Add {label} (click or drag onto canvas)")
         btn.add_css_class("flat")
         value = getattr(kind, "value", kind)
-        if value in ANNOTATION_TOOL_NAMES:
+        if value == "DESIGN_TABLE":
+            btn.connect("clicked", lambda _b: self.canvas.request_design_table())
+        elif value in ANNOTATION_TOOL_NAMES:
             btn.connect("clicked", lambda _b, t=value: self.canvas.add_annotation(t))
         else:
             btn.connect("clicked", lambda _b, k=kind: self.canvas.add_component(k))
@@ -1987,9 +2250,29 @@ class MainWindow(Gtk.ApplicationWindow):
                 f" · {k} note{'s' if k != 1 else ''}")
         if c.unstable:
             text += "   ⚠ oscillating"
+        sel = self.canvas.selection
+        ann = c.annotations.get(sel[1]) if sel is not None and sel[0] == "ann" else None
+        if ann is not None and ann.synth and ann.synth_info:
+            info = "; ".join(ann.synth_info.splitlines())
+            text += f"   ·   {'Design' if ann.synth_ok else '⚠ Design table'}: {info}"
         self.status.set_text(text)
         name = self.current_file.get_basename() if self.current_file else None
         self.set_title(f"{name} — {APP_TITLE}" if name else APP_TITLE)
+
+    def _on_synth_built(self, ann: Annotation) -> None:
+        """After a design table (re)build: show the expressions or the error."""
+        info = "; ".join(ann.synth_info.splitlines())
+        msg = f"Built: {info}" if ann.synth_ok else f"Table not built: {info}"
+        self._update_status()
+        if self.toasts is None or not info:
+            return
+        if self._toast is not None:
+            self._toast.dismiss()
+        toast = Adw.Toast.new(GLib.markup_escape_text(msg))
+        toast.set_timeout(4)
+        toast.set_priority(Adw.ToastPriority.HIGH)
+        self._toast = toast
+        self.toasts.add_toast(toast)
 
     # ---- keys -------------------------------------------------------------
     def _on_key(self, ctrl, keyval, keycode, state):
